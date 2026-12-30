@@ -10,11 +10,20 @@
 // element). Follow-up requests are made only when needed: a key to press, a drag destination,
 // an option to select, or a stricter "is it done" when the answers disagree.
 import { chromium } from "playwright";
+import { isBlood, startBlood } from "./blood.mjs";
+import { WEB_CAPABILITIES } from "./drivers/contract.mjs";
+import { PlaywrightDriver } from "./drivers/playwright-driver.mjs";
+import { GoalRunner, callDecision, assertExecution as assertDriverExecution, consumeAction, redactState } from "./goal-runner.mjs";
+import { WebGoalStrategy } from "./goal-strategies/web.mjs";
 import { DownloadManager, defaultDownloadsDir } from "./downloads.mjs";
-import { jev } from "./jev.mjs";
+import { NetworkLog } from "./network.mjs";
+import { VideoManager } from "./videos.mjs";
+import { jev, BACKEND } from "./jev.mjs";
+import { randomUUID } from "node:crypto";
+import { BOX_ACTIONS, prepareImage, boxPoint, boxQuestions, validBox, imageThresholds } from "./vision.mjs";
 import { ENUMERATE, TRACK_INTERACTIONS, EXTRACT_BLOCKS } from "./page-script.mjs";
-import { LocatorCache, cacheKey } from "./locator-cache.mjs";
-import { FIELDISH, SELECTISH, FILEISH, brief, pickCloser, pageDiff, repeatedElements, formatPage, formatDiff, redactPage, redactValues, SECRET_KEY, REDACTED } from "./page-model.mjs";
+import { LocatorCache } from "./locator-cache.mjs";
+import { FIELDISH, SELECTISH, FILEISH, brief, pageDiff, repeatedElements, formatPage, formatDiff, redactPage, redactValues } from "./page-model.mjs";
 import { WEBMCP_INIT, webmcpText } from "./webmcp.mjs";
 import { normalizeBlocks, batchBlocks, batchQuestions, pickBlocks, readResult, totalChars, MIN_PRUNE_CHARS, BUDGET_CHARS, DROP_BELOW, MAX_JEV_CALLS } from "./prune.mjs";
 
@@ -46,13 +55,9 @@ export const TOOLS = {
 export const WEBMCP_ACTION = "Call one of the page's own agent tools in `page.webmcp_tools`. The site provides them for agents and one call does the whole step (no typing into fields, no submit button), so when a tool does what the next step needs, choose this over click or type";
 // `back` is not offered to Jev (it proposed it after successful steps); callers can still use it via act().
 export const KEYS = ["Escape", "Tab", "Space", "Backspace", "Delete", "ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "PageDown", "PageUp", "Home", "End"];
-const TARGETED = new Set(["click", "type", "press_enter", "select", "hover", "right_click", "drag", "upload"]);
-const GUARDED = new Set(["click", "press_enter", "press_key"]);
-// a page tool can change anything the page can, unless the site marks it read-only
-const guarded = act => GUARDED.has(act.tool) || (act.tool === "webmcp" && !act.readOnly);
+const TARGETED = new Set(["click", "type", "clear", "press_enter", "select", "hover", "right_click", "drag", "upload"]);
 const ARG_SKIP = "(leave out)";
 const MAX_INLINE_ARGS = 24;   // argument questions carried in the decide() request
-const actLabel = act => act.tool === "webmcp" ? `tool ${act.webmcp}` : brief(act.el);
 // In-page helpers for scroll(). A box scrolls if its overflow allows it and its content is taller.
 const SCROLL_BOX_MAIN = () => {
   const scrolls = el => /(auto|scroll|overlay)/.test(getComputedStyle(el).overflowY) && el.scrollHeight > el.clientHeight + 1;
@@ -114,7 +119,7 @@ export function repeatsBlock(seq, k, times) {
 
 // JEV_BROWSER: a Playwright channel for an installed browser (chrome, chrome-beta, msedge, ...)
 // or the path to any Chromium-based browser's executable (Brave, Arc, Vivaldi, ...).
-// Empty or "chromium" keeps Playwright's own Chromium.
+// Empty or "chromium" keeps Playwright's own Chromium. "blood" is Blood Browser (see blood.mjs).
 export function browserOptions(use) {
   use = use?.trim();
   if (!use || use === "chromium") return {};
@@ -122,42 +127,78 @@ export function browserOptions(use) {
 }
 
 export class JevBrowser {
+  capabilities() { return WEB_CAPABILITIES; }
+  actionSpace() { return Object.keys(TOOLS); }
+  get currentUrl() { return this.page?.url() ?? null; }
+  readValue(element, observation) {
+    this.driver ??= new PlaywrightDriver(this);
+    return this.driver.readValue(element, observation);
+  }
+  getHtml() {
+    this.driver ??= new PlaywrightDriver(this);
+    return this.driver.getHtml();
+  }
+  viewportSize() { return this.page.viewportSize(); }
+  interrupt() { return this.context.close(); }
   // userDataDir -> persistent profile (logins survive restarts); browser -> share one Chromium.
   // highlight -> outline each target with Jev's decision before acting (for watching a headed run).
   // use -> an installed browser channel or executable path (default JEV_BROWSER).
-  static async launch({ headed = false, slowMo = 0, viewport = { width: 1280, height: 800 }, storageState, browser, userDataDir, highlight = false, downloadsDir = defaultDownloadsDir(), use = process.env.JEV_BROWSER } = {}) {
-    let context, own = false, downloads;
-    const custom = browserOptions(use), opts = { headless: !headed, slowMo, ...custom };
+  static async launch({ headed = false, slowMo = 0, viewport = { width: 1280, height: 800 }, storageState, browser, userDataDir, highlight = false, downloadsDir = defaultDownloadsDir(), recordVideo, use = process.env.JEV_BROWSER } = {}) {
+    let context, own = false, downloads, blood;
+    const videos = new VideoManager(recordVideo);
+    const wantsBlood = !browser && isBlood(use);
+    if (wantsBlood && (headed || userDataDir)) throw new Error("Blood Browser has no visible window and no persistent profile. Turn off headed mode and the profile, or use Chromium.");
+    const custom = wantsBlood ? {} : browserOptions(use), opts = { headless: !headed, slowMo, ...custom };
     try {
     downloads = new DownloadManager(downloadsDir);
     await downloads.initialize();
+    await videos.initialize();
+    const permissions = ["camera", "microphone", "notifications"];
     if (userDataDir) {
-      context = await chromium.launchPersistentContext(userDataDir, { ...opts, viewport, acceptDownloads: true });
+      context = await chromium.launchPersistentContext(userDataDir, { ...opts, viewport, permissions, acceptDownloads: true });
     } else {
       own = !browser;
+      if (wantsBlood) { blood = await startBlood({ slowMo }); browser = blood.browser; }
       browser ??= await chromium.launch(opts);
-      context = await browser.newContext({ viewport, storageState, acceptDownloads: true });
+      // Blood Browser asks for no permissions: it has no camera, microphone or notifications.
+      context = await browser.newContext({ viewport, storageState, ...(blood ? {} : { permissions }), acceptDownloads: true });
+      if (blood) await blood.prepare(context, await context.newPage());
     }
     } catch (e) {
+      if (blood) await blood.close();
+      else if (own) await browser?.close().catch(() => {});
       const msg = String(e.message);
-      if (Object.keys(custom).length && /is not found|ENOENT|Executable doesn't exist/i.test(msg)) throw new Error(`Browser "${use}" (JEV_BROWSER) was not found. Install it, or set JEV_BROWSER to a Chromium-based browser's executable path, or unset it to use Playwright's Chromium.`);
-      if (/Executable doesn't exist|browserType\.launch/i.test(msg) && /install/i.test(msg)) throw new Error("Chromium for Playwright is not installed. Run: npx playwright install chromium");
+      if (Object.keys(custom).length && /is not found|ENOENT|Executable doesn't exist/i.test(msg)) throw new Error(`Browser "${use}" (JEV_BROWSER) was not found. Install it, or set JEV_BROWSER to a Chromium-based browser's executable path, or unset it to use Playwright's Chromium.`, { cause: e });
+      if (/Executable doesn't exist|browserType\.launch/i.test(msg) && /install/i.test(msg)) throw new Error("Chromium for Playwright is not installed. Run: npx playwright install chromium", { cause: e });
       throw e;
     }
     await context.addInitScript(TRACK_INTERACTIONS);
     const b = new JevBrowser(browser, context, own);
     b.downloads = downloads;
+    b.blood = blood;
+    b.videos = videos;
     b.highlight = highlight;
     b.page = context.pages()[0] ?? await context.newPage();
-    for (const p of context.pages()) downloads.attach(p);
+    for (const p of context.pages()) { downloads.attach(p); videos.attach(p); }
+    await videos.ready();
+    if (videos.directory && !videos.items.some(item => item.status === "recording")) {
+      await context.close().catch(() => {});
+      if (blood) await blood.close();
+      else if (own) await browser?.close().catch(() => {});
+      throw new Error(videos.items.find(item => item.error)?.error ?? `Video recording failed to start for "${videos.directory}". No recording was created for the initial page.`);
+    }
     await b.page.evaluate(TRACK_INTERACTIONS);
     return b;
   }
 
   constructor(browser, context, ownBrowser) {
     this.browser = browser; this.context = context; this.ownBrowser = ownBrowser;
+    this.network = new NetworkLog(context);
     this.inflight = new Map(); this.events = []; this.frames = new Map(); this.lastPage = null;
     this.shown = null;               // the page whose element numbers the caller last saw
+    this.tabIds = new WeakMap(); this.nextTabId = 1;
+    this.trackedTabs = new WeakSet();
+    for (const p of context.pages()) this.trackTab(p);
     this.dialogPolicy = SAFE_DIALOGS;
     this.stats = { calls: 0, jev_ms: 0, tokens: 0 };
     // Persisted decisions: replay cached actions without calling Jev (JEV_CACHE=0 disables)
@@ -174,6 +215,7 @@ export class JevBrowser {
     const untrack = r => this.inflight.delete(r);
     context.on("request", track); context.on("requestfinished", untrack); context.on("requestfailed", untrack);
     context.on("page", p => this.downloads?.attach(p));
+    context.on("page", p => this.videos?.attach(p));
     context.on("page", p => {
       if (this.viewport) this.resize(p).catch(() => {});
       if (this._page && p !== this._page) { this.events.push(`new tab opened: ${p.url()}`); this.page = p; }
@@ -182,14 +224,64 @@ export class JevBrowser {
 
   get page() { return this._page; }
   set page(p) {
+    if (this._page && this._page !== p) {
+      this.shown = null; this.lastPage = null; this.diffBase = null;
+      this.visualTargets?.clear();
+      this.frames.clear(); this.needsTabSnapshot = true;
+    }
     this._page = p;
+    this.trackTab(p);
+  }
+
+  trackTab(p) {
+    if (!this.tabIds.has(p)) this.tabIds.set(p, `tab-${this.nextTabId++}`);
+    if (this.trackedTabs.has(p)) return;
+    this.trackedTabs.add(p);
     p.on("dialog", async d => {
       // confirm/prompt dialogs are often the site's own "are you sure?" before deleting or paying
       const accept = await Promise.resolve(this.dialogPolicy(d)).catch(() => false);
       this.events.push(`${d.type()} dialog "${d.message().slice(0, 100)}" ${accept ? "accepted" : "dismissed"}`);
       await (accept ? d.accept(this.promptText ?? undefined) : d.dismiss()).catch(() => {});
     });
-    p.on("close", () => { if (this._page === p) { const rest = this.context.pages(); if (rest.length) { this._page = rest.at(-1); this.events.push("tab closed; switched to previous tab"); } } });
+    p.on("framenavigated", () => { this.visualTargets?.clear(); });
+    p.on("close", () => { if (this._page === p) { const rest = this.context.pages().filter(p => !p.isClosed()); if (rest.length) { this.page = rest.at(-1); this.events.push("tab closed; switched to previous tab"); } } });
+  }
+
+  async listTabs() {
+    this.assertExecution();
+    const pages = this.context.pages().filter(p => !p.isClosed());
+    const tabs = await Promise.all(pages.map(async p => {
+      this.trackTab(p);
+      return { id: this.tabIds.get(p), url: p.url(), title: await p.title().catch(() => ""), active: p === this.page };
+    }));
+    return { tabs: tabs.filter((_, i) => !pages[i].isClosed()) };
+  }
+
+  async newTab({ url = "about:blank" } = {}) {
+    this.assertExecution();
+    if (typeof url !== "string" || !url.trim()) throw new Error("Provide a non-empty URL for the new tab");
+    const p = await this.context.newPage();
+    await p.bringToFront();
+    this.page = p;
+    await this.open(url);
+    return { status: "done", id: this.tabIds.get(p), url: p.url(), title: await p.title(), active: p === this.page };
+  }
+
+  async selectTab({ id, url, title }) {
+    this.assertExecution();
+    if ([id, url, title].filter(v => v !== undefined).length !== 1 ||
+        [id, url, title].some(v => v !== undefined && (typeof v !== "string" || !v.trim()))) {
+      throw new Error("Provide exactly one non-empty tab selector: id, url or title");
+    }
+    const { tabs } = await this.listTabs();
+    const matches = tabs.filter(t => id !== undefined ? t.id === id : url !== undefined ? t.url === url : t.title === title);
+    if (!matches.length) throw new Error("No open tab matches the selector; list tabs again");
+    if (matches.length > 1) throw new Error("Multiple tabs match the selector; select by id from listTabs");
+    const p = this.context.pages().find(p => this.tabIds.get(p) === matches[0].id && !p.isClosed());
+    if (!p) throw new Error("Tab was closed; list tabs again");
+    await p.bringToFront();
+    this.page = p;
+    return { status: "done", ...matches[0], active: true };
   }
 
   // Quiet = no fetch/xhr/document request in flight (ignoring ones older than 5s, e.g. long-poll)
@@ -256,7 +348,10 @@ export class JevBrowser {
           f.evaluate(ENUMERATE, { start, frame: n || undefined }),
           new Promise((_, rej) => { timer = setTimeout(() => rej(new Error("frame evaluate timed out")), 5000); }),
         ]);
-      } catch { continue; } finally { clearTimeout(timer); }
+      } catch (error) {
+        if (n === 0) throw new Error("Could not inspect the main page for a browser snapshot", { cause: error });
+        continue;
+      } finally { clearTimeout(timer); }
       if (n === 0) base = r;
       else if (!r.elements.length) continue;
       for (const e of r.elements) this.frames.set(e.i, f);
@@ -282,26 +377,19 @@ export class JevBrowser {
     const d = diff && prev ? pageDiff(redactPage(prev), redactPage(page)) : null;
     if (!d) {
       this.shown = page;
+      this.needsTabSnapshot = false;
       return `${diff ? "(no previous snapshot to diff against; showing the full page)\n" : ""}${formatPage(page, render)}`;
     }
     this.diffBase = { over: this.shown, page };
     return formatDiff(page, d, render);
   }
 
-  async call(state, questions) {
-    this.assertExecution();
-    if (this.execution && this.execution.remainingCalls-- <= 0) {
-      this.execution.error = Object.assign(new Error("Decision call budget exhausted"), { status: "limit_exceeded" });
-      throw this.execution.error;
-    }
-    const r = await this.ask(this.redact(state), questions, { signal: this.execution?.signal });
-    this.stats.calls++; this.stats.jev_ms += r.ms; this.stats.tokens += r.tokens;
-    return r;
+  async call(state, questions, options = {}) {
+    return callDecision(this, state, questions, options);
   }
 
   assertExecution() {
-    this.execution?.signal?.throwIfAborted();
-    if (this.execution?.error) throw this.execution.error;
+    assertDriverExecution(this);
   }
 
   ask(state, questions, options) { return jev(state, questions, options); }
@@ -309,28 +397,116 @@ export class JevBrowser {
   // Secret fields show as [redacted], and a secret value given to do() is cut from anything the
   // page echoes back (its text, a diff, a page tool's result) before the request leaves.
   redact(state) {
-    if (state.page) state = { ...state, page: redactPage(state.page) };
-    if (!this.secrets?.size) return state;
-    let json = JSON.stringify(state);
-    for (const v of this.secrets) json = json.split(JSON.stringify(v).slice(1, -1)).join(REDACTED);
-    return JSON.parse(json);
+    return redactState(this, state);
   }
 
   // Yes/no question about the current page -> probability.
-  async check(question) {
+  async check(question, { visual = false } = {}) {
+    if (visual) this.requireVision();
     await this.settle();
     const page = await this.snapshot();
-    const { answers } = await this.call({ page }, { q: { type: "noul", instructions: `Answer about \`page\`: ${question}` } });
+    let image = visual ? await this.captureVision() : null;
+    let { answers } = await this.call({ page, ...(image ? { screenshot: image.ref } : {}) }, {
+      q: { type: "noul", instructions: `Answer about \`page\`${image ? " and the visible pixels in `screenshot`" : ""}: ${question}` },
+      ...(!visual && BACKEND === "jev" ? { needs_visual: { type: "noul", instructions: `Does answering this question require seeing pixels, layout, colors, images or content missing from \`page\`? Question: ${question}` } } : {}),
+    }, image ? { assets: image.assets } : {});
+    if (!image && answers.needs_visual?.noul >= 0.5) {
+      image = await this.captureVision();
+      ({ answers } = await this.call({ page, screenshot: image.ref }, { q: { type: "noul", instructions: `Answer from the visible pixels in \`screenshot\` and \`page\`: ${question}` } }, { assets: image.assets }));
+    }
     return answers.q.noul;
   }
 
   // Pick one of `options` (array, or name -> description) about the current page.
-  async choose(question, options) {
+  async choose(question, options, { visual = false } = {}) {
+    if (visual) this.requireVision();
     await this.settle();
     const page = await this.snapshot();
     const criteria = Array.isArray(options) ? Object.fromEntries(options.map(o => [o, null])) : options;
-    const { answers } = await this.call({ page }, { q: { type: "choice", instructions: `Answer about \`page\`: ${question}`, criteria } });
+    const image = visual ? await this.captureVision() : null;
+    const { answers } = await this.call({ page, ...(image ? { screenshot: image.ref } : {}) }, { q: { type: "choice", instructions: `Answer about \`page\`${image ? " and `screenshot`" : ""}: ${question}`, criteria } }, image ? { assets: image.assets } : {});
     return { choice: answers.q.choice, probabilities: answers.q.probabilities, confidence: answers.q.confidence };
+  }
+
+  requireVision() {
+    if (BACKEND !== "jev") throw new Error("Screenshot validation and box selection are available only with the Jev backend");
+  }
+
+  async captureVision() {
+    this.requireVision(); this.assertExecution();
+    const page = this.page;
+    const viewport = await page.evaluate(() => ({ width: innerWidth, height: innerHeight, scrollX, scrollY }));
+    const mask = [];
+    for (const frame of page.frames()) {
+      mask.push(frame.locator('input[type="password"], [autocomplete="current-password"], [autocomplete="new-password"]'));
+      for (const secret of this.secrets ?? []) mask.push(frame.getByText(secret, { exact: false }));
+      if (this.secrets?.size) {
+        const inputs = frame.locator("input, textarea");
+        const indices = await inputs.evaluateAll((els, secrets) => els.flatMap((el, i) => secrets.some(s => el.value.includes(s)) ? [i] : []), [...this.secrets]);
+        for (const i of indices) mask.push(inputs.nth(i));
+      }
+    }
+    const buffer = await page.screenshot({ fullPage: false, scale: "css", animations: "disabled", caret: "hide", mask });
+    this.assertExecution();
+    if (page !== this.page) throw new Error("Active tab changed while capturing screenshot");
+    const image = await prepareImage(buffer, viewport);
+    this.assertExecution();
+    return { ...image, page, url: page.url() };
+  }
+
+  rememberBox(answer, visible, image, target) {
+    const thresholds = imageThresholds();
+    if (!Number.isFinite(visible) || visible < thresholds.presence) return { status: "not_found", p_visible: visible ?? 0, thresholds, info: "No unique visible target; box ignored" };
+    if (!validBox(answer?.box) || !Number.isFinite(answer?.confidence) || answer.confidence < thresholds.confidence) return { status: "ambiguous", p_visible: visible, confidence: answer?.confidence ?? 0, thresholds, info: "Invalid or low-confidence box; no action taken" };
+    let point;
+    try { point = boxPoint(answer.box, image); }
+    catch { return { status: "ambiguous", p_visible: visible, confidence: answer.confidence, info: "Box center is outside the screenshot content" }; }
+    const id = randomUUID();
+    this.visualTargets ??= new Map();
+    if (this.visualTargets.size >= 20) this.visualTargets.delete(this.visualTargets.keys().next().value);
+    // Keep only a fingerprint and geometry, never retain base64 screenshots in session state.
+    const { assets, ...frame } = image;
+    this.visualTargets.set(id, { ...frame, box: answer.box, point, target });
+    return { status: "done", box_id: id, box: answer.box, point, confidence: answer.confidence, p_visible: visible, thresholds };
+  }
+
+  async box(target) {
+    this.requireVision(); await this.settle();
+    const image = await this.captureVision();
+    const { answers } = await this.call({ screenshot: image.ref, target }, boxQuestions("`target`"), { assets: image.assets });
+    return this.rememberBox(answers.box, answers.visible?.noul, image, target);
+  }
+
+  async freshBox(id) {
+    this.requireVision();
+    const saved = this.visualTargets?.get(id);
+    if (!saved || saved.page !== this.page || saved.url !== this.page.url()) throw new Error("Box is stale or unknown; locate it again with browser_box");
+    const image = await this.captureVision();
+    if (image.hash !== saved.hash || JSON.stringify(image.viewport) !== JSON.stringify(saved.viewport)) {
+      this.visualTargets.delete(id);
+      throw new Error("Screenshot changed since box selection; locate it again with browser_box");
+    }
+    return { ...saved, image };
+  }
+
+  // Explicit visual action also uses the same irreversible policy as do(), including Code Mode.
+  async actBox({ box_id, action = "click", goal, value, allowIrreversible = false }) {
+    if (!BOX_ACTIONS.includes(action)) throw new Error(`Box does not support ${action}`);
+    if (!goal?.trim()) throw new Error("A visual action requires a goal");
+    if (action === "type" && value == null) throw new Error("no value to type");
+    const target = await this.freshBox(box_id);
+    const { image } = target;
+    const { answers } = await this.call({ screenshot: image.ref, task: { goal, action, target: target.target, box: target.box } }, {
+      irreversible: { type: "noul", instructions: "Would `task.action` on `task.target` in `screenshot` have a hard-to-undo effect such as paying, sending, deleting or publishing?" },
+    }, { assets: image.assets });
+    if (!allowIrreversible && !(answers.irreversible?.noul < 0.6)) return { status: "needs_confirmation", goal, box_id, info: "Visual action needs authorization for this exact goal" };
+    this.dialogPolicy = allowIrreversible ? ACCEPT_DIALOGS : this.dialogGuard(goal, 0.6);
+    this.heldDialog = null;
+    try {
+      const ms = await this.act({ tool: action, boxId: box_id, value });
+      await this.settle();
+      return { status: this.heldDialog ? "needs_confirmation" : "done", goal, box_id, action, ms, url: this.page.url() };
+    } finally { this.dialogPolicy = SAFE_DIALOGS; }
   }
 
   // The whole document's readable text, cut at structural boundaries, main frame first.
@@ -348,7 +524,10 @@ export class JevBrowser {
           f.evaluate(EXTRACT_BLOCKS, { maxBlock, maxChars, frame: n || undefined }),
           new Promise((_, rej) => { timer = setTimeout(() => rej(new Error("frame evaluate timed out")), 5000); }),
         ]);
-      } catch { continue; } finally { clearTimeout(timer); }
+      } catch (error) {
+        if (n === 0) throw new Error("Could not read the main page content", { cause: error });
+        continue;
+      } finally { clearTimeout(timer); }
       if (n === 0) base = r;
       blocks.push(...r.blocks);
       truncated ||= r.truncated;
@@ -399,7 +578,7 @@ export class JevBrowser {
     });
   }
 
-  async decide(page, goal, values, history, lastChange, webmcp = []) {
+  async decide(page, goal, values, history, lastChange, webmcp = [], image = null) {
     values = redactValues(values);   // what Jev sees; resolve() types the real value
     if (webmcp.length) page = { ...page, webmcp_tools: webmcp.map(t => ({ name: t.name, description: t.description.slice(0, 300), arguments: Object.keys(t.inputSchema?.properties ?? {}) })) };
     const task = { goal, ...(Object.keys(values).length ? { values } : {}), history, ...(lastChange ? { last_change: lastChange } : {}) };
@@ -413,6 +592,16 @@ export class JevBrowser {
       irreversible: { type: "noul", instructions: "Would the next action toward `task.goal` on `page` have an effect outside this browser that is hard to undo, such as placing an order, paying, sending a message, deleting data or publishing?" },
       tool: { type: "choice", instructions: "What is the next action toward `task.goal` on `page`, given what `task.history` already did?", criteria: webmcp.length ? { ...TOOLS, webmcp: WEBMCP_ACTION } : TOOLS },
     };
+    if (BACKEND === "jev" && !image) common.needs_visual = { type: "noul", instructions: "Does `task.goal` require visual validation (pixels, color, images, layout), or is the next target missing from `page.elements`, so a screenshot is needed?" };
+    if (image) {
+      page = { ...page, screenshot: image.ref };
+      for (const q of Object.values(common)) q.instructions += " Also use the visible pixels in `page.screenshot`.";
+      Object.assign(common, {
+        visual_target: { type: "choice", instructions: "Should the next action use a numbered DOM element or a screenshot box? Use box only for click/type/press_enter/hover/right_click when the DOM target is missing or unsuitable.", criteria: { dom: "A numbered page element", box: "A visual target missing or unsuitable in the DOM" } },
+        ...Object.fromEntries(Object.entries(boxQuestions("the target for the NEXT action toward `task.goal` (not the entire goal)")).map(([k, v]) => [k, { ...v, instructions: v.instructions.replaceAll("`screenshot`", "`page.screenshot`") }])),
+      });
+    }
+    const call = (state, questions) => this.call(state, questions, image ? { assets: image.assets } : {});
     let argKeys;
     if (webmcp.length) {
       common.use_tool = { type: "noul", instructions: "Can one of `page.webmcp_tools` (the page's own tools for agents) do the next step toward `task.goal`, given what `task.history` already did? A tool call replaces typing into fields and pressing buttons for that step." };
@@ -428,7 +617,7 @@ export class JevBrowser {
 
     if (page.elements.length <= MAX_SINGLE && JSON.stringify(page).length <= MAX_STATE_CHARS) {
       targetQ.criteria = Object.fromEntries(page.elements.map(e => [String(e.i), null]));
-      const r = await this.call({ page, task }, { ...common, ...(page.elements.length ? { target: targetQ } : {}) });
+      const r = await call({ page, task }, { ...common, ...(page.elements.length ? { target: targetQ } : {}) });
       return { ...r.answers, stages: 1, argKeys };
     }
     // Two stages: groups of consecutive elements, then elements in the likeliest groups.
@@ -437,8 +626,8 @@ export class JevBrowser {
       const els = page.elements.slice(k, k + GROUP);
       groups.push({ g: groups.length, summary: els.map(e => (e.label || e.text || e.placeholder || e.href || e.tag).slice(0, 24)).join(" | ").slice(0, 700) });
     }
-    const lite = { url: page.url, title: page.title, text: page.text, metrics: page.metrics, dialogs: page.dialogs, groups, ...(page.webmcp_tools ? { webmcp_tools: page.webmcp_tools } : {}) };
-    const r1 = await this.call({ page: lite, task }, {
+    const lite = { url: page.url, title: page.title, text: page.text, metrics: page.metrics, dialogs: page.dialogs, groups, ...(image ? { screenshot: image.ref } : {}), ...(page.webmcp_tools ? { webmcp_tools: page.webmcp_tools } : {}) };
+    const r1 = await call({ page: lite, task }, {
       ...common,
       group: { type: "choice", instructions: "Which entry of `page.groups` (by its `g`) contains the element the next action toward `task.goal` should act on? Each group summarises consecutive page elements.", criteria: Object.fromEntries(groups.map(g => [String(g.g), null])) },
     });
@@ -545,17 +734,37 @@ export class JevBrowser {
   // act = { tool, target?, value?, key?, destination? }
   async act(act) {
     this.assertExecution();
-    if (this.execution && this.execution.remainingActions-- <= 0) {
-      this.execution.error = Object.assign(new Error("Browser action budget exhausted"), { status: "limit_exceeded" });
-      throw this.execution.error;
-    }
+    const boxTarget = act.boxId ? await this.freshBox(act.boxId) : undefined;
+    consumeAction(this);
+    return this.execute(act, { boxTarget });
+  }
+
+  async execute(act, { boxTarget } = {}) {
     const t = Date.now();
+    if (act.boxId) {
+      if (!BOX_ACTIONS.includes(act.tool)) throw new Error(`Box does not support ${act.tool}`);
+      if (act.tool === "type" && act.value == null) throw new Error("no value to type");
+      if (!boxTarget) throw new Error("Box execution requires a fresh visual target");
+      const { point } = boxTarget;
+      this.visualTargets.delete(act.boxId);
+      if (act.tool === "hover") await this.page.mouse.move(point.x, point.y);
+      else {
+        await this.page.mouse.click(point.x, point.y, act.tool === "right_click" ? { button: "right" } : {});
+        this.assertExecution();
+        if (act.tool === "type") {
+          await this.page.keyboard.press(process.platform === "darwin" ? "Meta+A" : "Control+A");
+          await this.page.keyboard.insertText(String(act.value));
+        } else if (act.tool === "press_enter") await this.page.keyboard.press("Enter");
+      }
+      return Date.now() - t;
+    }
     const needs = TARGETED.has(act.tool) || (act.tool === "press_key" && act.target != null);
     const loc = needs ? this.locate(act.target) : null;
     if (needs && act.target == null) throw new Error(`${act.tool} needs a target element`);
     const o = { timeout: 4000 };
     switch (act.tool) {
       case "click": await loc.click(o); break;
+      case "clear": await loc.fill("", o); break;
       case "right_click": await loc.click({ button: "right", ...o }); break;
       case "type": {
         if (act.value == null) throw new Error("no value to type");
@@ -566,7 +775,7 @@ export class JevBrowser {
         if (v.length <= 120) await loc.pressSequentially(v, { delay: 5, ...o }); else await loc.fill(v, o);
         const got = await loc.inputValue({ timeout: 1000 }).catch(() => null);
         this.assertExecution();
-        if (got !== null && got !== v) await loc.fill(v, o);
+        if (got !== null && got !== v) throw Object.assign(new Error("Typed field did not retain the requested value"), { outcome: "unknown", code: "web_action_outcome_unknown" });
         break;
       }
       case "press_enter": await loc.press("Enter", o); break;
@@ -577,7 +786,10 @@ export class JevBrowser {
       }
       case "select": {
         const v = String(act.value ?? "");
-        await loc.selectOption({ label: v }, o).catch(() => loc.selectOption(v, o));
+        const byLabel = await loc.evaluate((element, value) => [...element.options].some(option => option.label === value), v, o);
+        this.assertExecution();
+        try { await loc.selectOption(byLabel ? { label: v } : v, o); }
+        catch (error) { error.outcome ??= "unknown"; throw error; }
         break;
       }
       case "hover": await loc.hover(o); break;
@@ -597,7 +809,7 @@ export class JevBrowser {
       case "none": break;
       case "webmcp": {
         const r = await this.runWebmcp(act.webmcp, act.args ?? {});
-        if (r.error) throw new Error(`page tool ${act.webmcp}: ${r.error}`);
+        if (r.error) throw Object.assign(new Error(`page tool ${act.webmcp}: ${r.error}`), { outcome: "unknown", code: "webmcp_outcome_unknown" });
         act.result = webmcpText(r.result, 300);
         break;
       }
@@ -645,8 +857,9 @@ export class JevBrowser {
   // Element numbers the caller saw can be stale: the page changed, or check()/choose() renumbered
   // it. Map number i from the page shown to the caller onto a fresh snapshot, matching the element
   // by name, surrounding text and frame (the k-th of its look-alikes stays the k-th).
-  currentElement(i, cur) {
-    const old = this.shown ?? cur;
+  currentElement(i, cur, previous = this.shown) {
+    if (this.needsTabSnapshot) throw new Error("the active tab changed; take a new snapshot before acting on element numbers");
+    const old = previous ?? cur;
     const path = u => { try { const x = new URL(u); return x.origin + x.pathname; } catch { return u; } };
     if (path(old.url) !== path(cur.url)) throw new Error(`the page changed since element ${i} was listed (${old.url} -> ${cur.url}); take a new snapshot`);
     const was = old.elements.find(e => e.i === i);
@@ -705,206 +918,10 @@ export class JevBrowser {
     };
   }
 
-  async runGoal(goal, { values = {}, maxActions = 10, doneAt = 0.5, minTarget = 0.3, allowIrreversible = false, irreversibleAt = 0.6, log = () => {} } = {}) {
-    const t0 = Date.now(); const calls0 = this.stats.calls;
-    this.secrets ??= new Set();
-    for (const [k, v] of Object.entries(values)) if (SECRET_KEY.test(k) && String(v).length >= 4) this.secrets.add(String(v));
-    const history = []; const rounds = [];
-    let prevPage = null, waits = 0, page = null, status = "max_actions", info, pending, retried = false;
-    let cacheHits = 0, cacheSaved = 0;
-    const seen = new Map(), dismissed = new Map();   // url -> dismiss attempts
-    this.promptText = values.prompt;
-    for (let round = 0; round <= maxActions; round++) {
-      this.assertExecution();
-      await this.settle();
-      page = await this.snapshot();
-      if (this.events.length) history.push(...this.events.splice(0).map(e => ({ event: e })));
-
-      // Cache fast path: a persisted decision for (goal, url, round) replays without a Jev
-      // call. Validated against the fresh snapshot: the stored XPath must map to exactly one
-      // enumerated element in the same frame, with the same brief, and any value it types
-      // must be available. On mismatch the entry is evicted and Jev decides (self-healing).
-      const ck = this.cache && round < maxActions ? cacheKey(goal, page.url, round) : null;
-      const cached = ck ? this.cache.get(ck) : null;
-      if (cached) {
-        const el = page.elements.find(e => e.xpath && e.xpath === cached.xpath && (e.frame ?? null) === (cached.frame ?? null));
-        const briefOk = el && brief(el) === cached.brief;
-        const needsValue = ["type", "upload"].includes(cached.tool);
-        const valueOk = !needsValue || (cached.valueKey != null && values[cached.valueKey] != null);
-        if (el && briefOk && valueOk) {
-          const act = { tool: cached.tool, target: el.i, el, valueKey: cached.valueKey, value: cached.valueKey != null ? values[cached.valueKey] : cached.option, p_tool: 1, p_target: 1, candidates: [] };
-          const r = { round, cached: true, tool: act.tool, p_tool: 1, target: act.target, p_target: 1, el: brief(act.el), value: act.valueKey, elements: page.elements.length };
-          rounds.push(r); cacheHits++;
-          log(`  r${round}: [cache] ${act.tool} -> #${act.target} ${r.el}${act.valueKey ? ` value=${act.valueKey}` : ""}`);
-          const h = { action: act.tool, element: brief(act.el) };
-          if (act.valueKey && ["type", "select", "upload"].includes(act.tool)) h.value = act.valueKey;
-          if (act.tool === "select" && act.value != null) h.option = act.value;
-          if (this.highlight && act.target != null) await this.showDecision(act, r).catch(() => {});
-          try { r.act_ms = await this.act(act); }
-          catch (e) { h.error = actionError(e); r.error = h.error; this.cache.evict(ck); log(`  ! ${h.error} (cache entry evicted)`); }
-          history.push(h);
-          if (this.heldDialog) {
-            this.cache.evict(ck);
-            status = "needs_confirmation"; info = "the cached action opened a confirmation dialog that looks hard to undo, so it was dismissed; call again with allow_irreversible to accept it";
-            pending = { action: h.action, element: h.element, dialog: this.heldDialog.message, p_irreversible: this.heldDialog.p_irreversible };
-            break;
-          }
-          prevPage = page;
-          continue;
-        }
-        this.cache.evict(ck);
-      }
-
-      const webmcp = await this.webmcpTools();
-      const a = await this.decide(page, goal, values, history.slice(-12), round ? pageDiff(redactPage(prevPage), redactPage(page)) : undefined, webmcp);
-      prevPage = page;
-      const act = this.resolve(page, a, values, webmcp);
-      const done = Math.max(a.done.noul, a.done_change?.noul ?? 0);
-      const r = {
-        round, done: +done.toFixed(2), done_plain: +a.done.noul.toFixed(2), done_change: +(a.done_change?.noul ?? 0).toFixed(2),
-        blocked: +a.blocked.noul.toFixed(2), error_shown: +a.error.noul.toFixed(2), login: +a.login.noul.toFixed(2), irreversible: +a.irreversible.noul.toFixed(2),
-        tool: act.tool, p_tool: +act.p_tool.toFixed(2), target: act.target, p_target: +act.p_target.toFixed(2), el: actLabel(act),
-        value: act.valueKey, elements: page.elements.length, stages: a.stages, candidates: act.candidates,
-      };
-      rounds.push(r);
-      log(`  r${round}: ${act.tool}(${r.p_tool}) -> ${act.target != null ? `#${act.target} ` : ""}${r.el} (${r.p_target})${act.valueKey ? ` value=${act.valueKey}` : ""}  done=${r.done} err=${r.error_shown} login=${r.login} irrev=${r.irreversible}${a.use_tool ? ` use_tool=${a.use_tool.noul.toFixed(2)}` : ""}  [${page.elements.length} els${a.stages === 2 ? ", 2-stage" : ""}]`);
-
-      if (round > 0 ? done >= doneAt && done < 0.85 && act.tool !== "none" : done >= 0.9) {
-        // "done" and "next action" disagree: settle it with a stricter single question. In round 0
-        // nothing has been done yet, so any "done" is checked (labels like a "Done" button mislead it).
-        const c = await this.call({ page, task: { goal, history: history.slice(-12) } }, { complete: { type: "noul", instructions: "Is everything `task.goal` asks for already finished on `page`, so that no further action (such as pressing a submit, search or continue button) is needed?" } });
-        r.confirm = +c.answers.complete.noul.toFixed(2);
-        log(`     confirm=${r.confirm}`);
-        if (r.confirm >= 0.65) { status = "done"; break; }
-        if (r.confirm >= 0.45) { status = "likely_done"; info = "the page looks done but Jev is unsure; verify with a check, snapshot or screenshot"; break; }
-        if (act.tool === "none" && a.use_tool?.noul >= 0.5) {
-          // not done after all, and a page tool fits the next step: use it
-          Object.assign(act, this.resolve(page, { ...a, tool: { ...a.tool, choice: "webmcp" } }, values, webmcp));
-          r.tool = act.tool; r.el = actLabel(act);
-        }
-        if (a.irreversible.noul >= irreversibleAt && guarded(act)) {
-          // the goal looks mostly done and the next step is hard to undo: stop rather than overstep
-          status = "done"; info = "stopped before an action that looks irreversible and may go beyond this goal";
-          pending = { action: act.tool, element: actLabel(act), p_irreversible: r.irreversible };
-          break;
-        }
-      } else if (done >= (round > 0 ? doneAt : 0.9) && (done >= 0.85 || act.tool === "none" || round === 0)) { status = "done"; break; }
-      if (round === maxActions) break;
-      if (a.login.noul >= 0.7 && !Object.keys(values).length) {
-        // no credentials to type: hand back instead of clicking through sign-in (incl. third-party SSO)
-        status = "needs_login"; info = "the page wants a sign-in and no values were given; log in (e.g. in a headed persistent profile) or pass credentials in values"; break;
-      }
-      if (round > 0 && a.error.noul >= 0.7) { status = "error"; info = "the page shows an error after the last action"; break; }
-      if (act.tool === "none" && round === 0 && !retried) {
-        // content that appears after a delay (modals, late renders): look once more before giving up
-        retried = true; await sleep(1500); round--; rounds.pop(); continue;
-      }
-      if (act.tool === "none" && round > 0 && done >= 0.35 && a.error.noul < 0.5 && a.blocked.noul < 0.5) {
-        // Jev sees nothing left to do after acting, but "done" is soft: let the caller verify
-        status = "likely_done"; info = "no further action seems needed but Jev is unsure the goal is met; verify with a check, snapshot or screenshot"; break;
-      }
-      if (act.tool === "none") { status = a.blocked.noul >= 0.5 ? "blocked" : "stuck"; break; }
-      if (a.blocked.noul >= 0.85) { status = "blocked"; break; }
-      if (act.tool === "wait") {
-        if (++waits > 6) { status = "stuck"; info = "page never finished loading"; break; }
-        await this.settle({ max: 4000 }); await sleep(600); history.push({ action: "wait" }); continue;
-      }
-      if ((TARGETED.has(act.tool) || act.tool === "webmcp") && act.p_target < minTarget) { status = "ambiguous"; info = "target confidence too low; refine the goal or act on a candidate directly"; break; }
-      const seenKey = `${act.tool}|${actLabel(act)}|${["type", "select", "upload"].includes(act.tool) ? act.valueKey : ""}|${page.url}|${page.text}|${JSON.stringify(page.elements)}`;
-      seen.set(seenKey, (seen.get(seenKey) ?? 0) + 1);
-      if (seen.get(seenKey) >= 3) { status = "stuck"; info = "repeating the same action on the same page without progress"; break; }
-      const seq = [...history.filter(h => h.action).map(h => `${h.action}|${h.element}|${h.value ?? ""}`), `${act.tool}|${actLabel(act)}|${["type", "select", "upload"].includes(act.tool) ? act.valueKey ?? "" : ""}`];
-      if (repeatsBlock(seq, 2, 3) || repeatsBlock(seq, 3, 3) || repeatsBlock(seq, 1, 8)) { status = "stuck"; info = "repeating the same sequence of actions; the goal may already be done — check the page"; break; }
-
-      // follow-up questions only for the chosen action
-      if (act.tool === "select" && act.value == null && act.el?.options?.length) {
-        const { answers } = await this.call({ page, task: { goal }, dropdown: act.el }, { opt: { type: "choice", instructions: "Which option of `dropdown.options` should be chosen for `task.goal`?", criteria: Object.fromEntries(act.el.options.map(o => [o, null])) } });
-        act.value = answers.opt.choice; act.valueKey = undefined;
-      }
-      if (act.tool === "press_key") {
-        const { answers } = await this.call({ page: { url: page.url, title: page.title, text: page.text, dialogs: page.dialogs }, task: { goal, history: history.slice(-6) } }, { key: { type: "choice", instructions: "Which keyboard key should be pressed next for `task.goal`?", criteria: Object.fromEntries(KEYS.map(k => [k, null])) } });
-        act.key = answers.key.choice;
-        const tgt = act.el; if (!tgt || !(FIELDISH(tgt) || tgt.tag.startsWith("input"))) act.target = null;   // page-level key press
-      }
-      if (act.tool === "drag") {
-        const others = page.elements.filter(e => e.i !== act.target).slice(0, MAX_SINGLE);
-        if (!others.length) { status = "stuck"; info = "nothing on the page to drop onto"; break; }
-        const { answers } = await this.call({ page: { ...page, elements: others }, task: { goal, dragging: brief(act.el) } }, { dest: { type: "choice", instructions: "Onto which entry of `page.elements` (by its `i`) should `task.dragging` be dropped for `task.goal`?", criteria: Object.fromEntries(others.map(e => [String(e.i), null])) } });
-        act.destination = +answers.dest.choice;
-        r.destination = brief(page.elements.find(e => e.i === act.destination));
-      }
-      if (act.tool === "webmcp" && !act.args) act.args = await this.webmcpArgs(page, goal, history.slice(-12), act, values);
-      if (guarded(act) && !allowIrreversible && a.irreversible.noul >= irreversibleAt) {
-        status = "needs_confirmation"; info = "the next action looks hard to undo; call again with allow_irreversible to proceed";
-        pending = { action: act.tool, element: actLabel(act), ...(act.argKeys ? { args: act.argKeys } : {}), ...(act.key ? { key: act.key } : {}), p_irreversible: r.irreversible };
-        break;
-      }
-
-      const h = { action: act.tool, element: actLabel(act) };
-      if (act.argKeys && Object.keys(act.argKeys).length) h.args = act.argKeys;
-      if (act.tool === "select" && act.value != null) h.option = act.value;
-      if (act.valueKey && ["type", "select", "upload"].includes(act.tool)) h.value = act.valueKey;
-      if (act.key) h.key = act.key;
-      if (r.destination) h.destination = r.destination;
-      if (this.highlight && act.target != null) await this.showDecision(act, r).catch(() => {});
-      try { r.act_ms = await this.act(act); if (act.result != null) h.result = act.result; }
-      catch (e) { h.error = actionError(e); r.error = h.error; log(`  ! ${h.error}`); }
-      history.push(h);
-      // Persist this decision so the next run of the same goal replays it without Jev.
-      // Irreversible actions are never cached (Jev re-checks them each run) and neither
-      // are secrets: only the valueKey name is stored, never the value.
-      if (this.cache && ck && !h.error && !this.heldDialog && act.el?.xpath
-          && ["click", "type", "press_enter", "select", "hover", "right_click", "upload"].includes(act.tool)
-          && (a.irreversible?.noul ?? 0) < irreversibleAt) {
-        this.cache.put(ck, {
-          tool: act.tool, xpath: act.el.xpath, frame: act.el.frame ?? null, brief: brief(act.el),
-          ...(act.valueKey && ["type", "select", "upload"].includes(act.tool) ? { valueKey: act.valueKey } : {}),
-          ...(act.tool === "select" && act.value != null ? { option: act.value } : {}),
-        });
-        cacheSaved++;
-      }
-      // A modal/banner covers the target: if an uncovered control plainly says "close", dismiss it
-      // so the next round can retry (Jev keeps picking the covered target otherwise). At most two
-      // attempts per URL; if the target is still covered afterwards, say so in the history.
-      if (h.error?.startsWith("click blocked") && (dismissed.get(page.url) ?? 0) < 2) {
-        // re-read the page: the overlay often appeared after the snapshot this round decided on
-        const now = await this.snapshot().catch(() => null);
-        const closer = now && pickCloser(now.elements, now.url);
-        if (closer) {
-          dismissed.set(now.url, (dismissed.get(now.url) ?? 0) + 1);
-          const d = { action: "dismiss_overlay", element: `${closer.tag} "${String(closer.text || closer.label || closer.hint).slice(0, 50)}"` };
-          const before = this.page.url();
-          try {
-            await this.act({ tool: "click", target: closer.i }); await this.settle({ max: 2000 });
-            if (this.page.url() !== before) d.navigated = this.page.url();
-            else {
-              const after = await this.snapshot().catch(() => null);
-              const target = after?.elements.find(e => brief(e) === brief(act.el) && (e.near ?? "") === (act.el?.near ?? ""));
-              if (target?.covered) d.still_covered = true;
-            }
-          } catch (e) { d.error = actionError(e); }
-          log(`  ~ dismiss_overlay ${d.element}${d.error ? ` ! ${d.error}` : ""}${d.still_covered ? " (target still covered)" : ""}`);
-          history.push(d);
-        }
-      }
-      if (this.heldDialog) {
-        status = "needs_confirmation"; info = "the action opened a confirmation dialog that looks hard to undo, so it was dismissed; call again with allow_irreversible to accept it";
-        pending = { action: h.action, element: h.element, dialog: this.heldDialog.message, p_irreversible: this.heldDialog.p_irreversible };
-        break;
-      }
-    }
-    this.shown = page;
-    if (this.events.length) history.push(...this.events.splice(0).map(e => ({ event: e })));
-    const out = { status, goal, url: this.page.url(), title: await this.page.title().catch(() => ""), actions: history, rounds, jev_calls: this.stats.calls - calls0, ms: Date.now() - t0 };
-    if (cacheHits || cacheSaved) out.cache = { hits: cacheHits, saved: cacheSaved };
-    if (info) out.info = info;
-    if (pending) out.pending = pending;
-    out.done_score = +(rounds.at(-1)?.done ?? 0);
-    if (!["done", "likely_done"].includes(status)) {
-      out.page_text = page?.text?.slice(0, 600);
-      if (["ambiguous", "stuck", "max_actions"].includes(status)) out.candidates = rounds.at(-1)?.candidates;
-    }
-    return out;
+  runGoal(goal, options = {}) {
+    this.driver ??= new PlaywrightDriver(this);
+    this.goalRunner ??= new GoalRunner(this.driver, new WebGoalStrategy(this, { backend: BACKEND, keys: KEYS, actionError, repeatsBlock }));
+    return this.goalRunner.run(goal, options);
   }
 
   async showDecision(act, r) {
@@ -936,16 +953,27 @@ export class JevBrowser {
     const r = await this.runWebmcp(name, args, timeout);
     await this.settle({ max: 4000 });   // a tool may navigate or re-render
     const out = { tool: name, url: this.page.url(), ms: Date.now() - t0 };
-    if (r.error) out.error = r.error; else out.result = webmcpText(r.result);
+    if (r.error) Object.assign(out, { status: "error", error: r.error, outcome: "unknown" }); else out.result = webmcpText(r.result);
     if (this.events.length) out.events = this.events.splice(0);
     return out;
   }
 
   async screenshot({ path, fullPage = false } = {}) { return this.page.screenshot({ path, fullPage }); }
+  async stopRecording() {
+    this.assertExecution();
+    return this.videos.stop();
+  }
+  async startRecording() {
+    this.assertExecution();
+    return this.videos.start(this.context);
+  }
   async close() {
     const pending = await this.downloads?.drain();
+    const videos = await this.videos?.stop();
+    this.network.close();
     await this.context.close().catch(() => {});
-    if (this.ownBrowser) await this.browser.close().catch(() => {});
-    return { pending_downloads: pending ?? [] };
+    if (this.blood) await this.blood.close();
+    else if (this.ownBrowser) await this.browser.close().catch(() => {});
+    return { pending_downloads: pending ?? [], ...videos };
   }
 }
