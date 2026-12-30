@@ -111,7 +111,7 @@ async function closeSession() {
   return sessions.close(currentSession());
 }
 const text = obj => ({ content: [{ type: "text", text: typeof obj === "string" ? obj : JSON.stringify({ ...obj, ...(currentSession() ? { session_id: currentSession().id } : {}) }, null, 1) }] });
-const fail = e => ({ isError: true, ...text({ status: e?.status ?? "error", info: errorDiagnostic(e).message, error: e?.diagnostic ?? errorDiagnostic(e) }) });
+const fail = e => ({ isError: true, ...text({ status: e?.status ?? "error", info: errorDiagnostic(e).message, error: errorDiagnostic(e, e?.diagnostic ?? {}), ...(e?.outcome ? { outcome: e.outcome } : {}) }) });
 const wrap = fn => async (args, extra) => { try {
   const { session_id, ...input } = args;
   const entry = sessions.resolve(session_id);
@@ -157,7 +157,7 @@ registerBrowserTool("browser_open", {
   const r = await b.open(url);
   const page = await b.snapshot();
   const webmcp = (await b.webmcpTools()).map(t => t.name);
-  return text({ ...r, ...backendInfo(), browser: currentSession().browser, viewport: b.page.viewportSize(), ...b.videos.list(), downloads_dir: b.downloads.directory, cache_enabled: !!b.cache, elements: page.elements.length, visible_text: page.text.slice(0, 400), ...(webmcp.length ? { webmcp_tools: webmcp } : {}) });
+  return text({ ...r, ...backendInfo(), browser: currentSession().browser, viewport: b.viewportSize(), ...b.videos.list(), downloads_dir: b.downloads.directory, cache_enabled: !!b.cache, elements: page.elements.length, visible_text: page.text.slice(0, 400), ...(webmcp.length ? { webmcp_tools: webmcp } : {}) });
 }));
 
 registerBrowserTool("browser_list_tabs", {
@@ -203,7 +203,7 @@ registerBrowserTool("browser_do", {
   const actions = r.actions.map(h => h.event ? `(event) ${h.event}` : `${h.action}${h.key ? ` ${h.key}` : ""} ${h.element ?? ""}${h.value ? ` <- values.${h.value}` : ""}${h.option ? ` <- "${h.option}"` : ""}${h.destination ? ` -> ${h.destination}` : ""}${h.args ? ` ${JSON.stringify(h.args)}` : ""}${h.result ? ` => ${JSON.stringify(h.result.slice(0, 120))}` : ""}${h.error ? `  ERROR: ${h.error}` : ""}`.trim());
   const out = { status: r.status, ...backendInfo(), url: r.url, title: r.title, actions, downloads: b.downloads.list(), done_score: r.done_score, decision_calls: r.jev_calls, jev_calls: r.jev_calls, ms: r.ms };
   if (r.cache) out.cache = r.cache;
-  for (const k of ["info", "pending", "page_text", "candidates"]) if (r[k]) out[k] = r[k];
+  for (const k of ["info", "pending", "page_text", "candidates", "verification_failures", "outcome", "error"]) if (r[k]) out[k] = r[k];
   if (explain) out.rounds = r.rounds.map(({ candidates, ...x }) => x);
   return text(out);
 }));
@@ -248,7 +248,7 @@ registerBrowserTool("browser_execute", {
       onAbort: async () => {
         // Cancel Playwright auto-waits immediately, before graceful download draining.
         const entry = currentSession();
-        if (entry.session) await (await entry.session.catch(() => null))?.context.close().catch(() => {});
+        if (entry.session) await (await entry.session.catch(() => null))?.interrupt().catch(() => {});
         await closeSession();
       },
       invoke: async (method, input, policy) => {
@@ -323,7 +323,7 @@ registerBrowserTool("browser_act", {
   title: "Act on element",
   description: "Perform one action on an element number from the latest browser_snapshot (or from browser_do candidates). No decision model involved. Numbers are matched to the current page; if the element is gone, take a new snapshot. Confirm/prompt dialogs the action opens are dismissed unless accept_dialog is true.",
   inputSchema: {
-    action: z.enum(["click", "type", "press_enter", "press_key", "select", "hover", "right_click", "drag", "upload", "scroll", "back"]),
+    action: z.enum(["click", "type", "clear", "wait", "press_enter", "press_key", "select", "hover", "right_click", "drag", "upload", "scroll", "back"]),
     element: z.number().int().optional().describe("Element number [i]; optional for scroll to select its containing scroll area; not needed for back/page-level press_key"),
     value: z.string().optional().describe("Text to type, option label, file path, or up/down for scroll (default down)"),
     key: z.string().optional().describe("Key for press_key, e.g. Escape"),

@@ -5,4 +5,6 @@ export { brief, pageDiff, formatPage, formatDiff, redactPage } from "./page-mode
 export { executeCode, BrowserLease } from "./code-mode.mjs";
 export { invokeBrowser, CODE_API_TYPES } from "./browser-api.mjs";
 export { runAgentTask } from "./blood-agent.mjs";
+export { PlaywrightDriver } from "./drivers/playwright-driver.mjs";
+export { GoalRunner } from "./goal-runner.mjs";
 export { webmcpText } from "./webmcp.mjs";

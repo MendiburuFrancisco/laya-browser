@@ -441,7 +441,7 @@ archivos, claves del backend, red general ni objetos Playwright. Las operaciones
 validadas pasan al navegador del servidor. Espera cada llamada con `await`; la
 sesión se usa en serie incluso con `Promise.all`.
 
-Límites predeterminados: 60 segundos, 30 llamadas a la interfaz, 100 llamadas de
+Límites predeterminados: 120 segundos, 30 llamadas a la interfaz, 100 llamadas de
 decisión, 100 acciones de navegador, 32 MiB de memoria y 20.000 caracteres de
 salida JSON. Puedes ajustar `timeout_ms`, `max_operations`, `max_decision_calls`,
 `max_browser_actions` y `max_output_chars` dentro de los límites publicados en
@@ -504,7 +504,9 @@ llama a `browser_open` con `browser: "blood"`. Para volver, llama a
 `browser_close` y luego a `browser_open` con `browser: "chromium"`. Las páginas y
 las cookies no pasan de un navegador a otro.
 
-Las descargas quedan en la misma carpeta con los dos navegadores. Blood Browser
+Las descargas quedan en la misma carpeta con los dos navegadores. La grabación de
+vídeo también funciona con los dos: usa `JEV_BROWSER_VIDEO_DIR` o `record_video`.
+Abre los WebM en otro reproductor, porque Blood Browser no los reproduce. Blood Browser
 no tiene ventana visible ni perfil persistente. Es pre-alpha y su TLS no tiene
 auditoría: no lo uses con credenciales reales ni datos sensibles.
 

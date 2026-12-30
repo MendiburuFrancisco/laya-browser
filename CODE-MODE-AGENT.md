@@ -130,7 +130,7 @@ determinan qué versión está disponible. No inventes métodos o parámetros.
   **esa sesión**; revisa `session_closed`. No afecta a las demás. No presupongas
   login, ausencia de efectos ni recuperación de vídeos tras ese cierre.
 
-Predeterminados: 60.000 ms, 30 operaciones, 100 decisiones, 100 acciones,
+Predeterminados: 120.000 ms, 30 operaciones, 100 decisiones, 100 acciones,
 20.000 caracteres de salida y 32 MiB de memoria del sandbox. Máximos ajustables:
 300.000 ms, 100 operaciones, 300 decisiones, 1.000 acciones y 200.000 caracteres.
 El timeout del cliente MCP debe ser suficiente para el programa.

@@ -5,11 +5,11 @@ export async function runPlan(b, steps, { url, log = () => {}, onProgress = () =
   const started = Date.now(), calls = b.stats.calls;
   let completed = 0, current = 0, phase = url ? "navigation" : "step";
   const summary = () => ({ completed, total: steps.length, remaining: steps.length - completed,
-    decision_calls: b.stats.calls - calls, ms: Date.now() - started, url: b.page?.url() ?? null });
+    decision_calls: b.stats.calls - calls, ms: Date.now() - started, url: b.currentUrl ?? null });
   const failed = result => ({ ...summary(), status: result.status, phase, failed_step: current + 1, goal: steps[current]?.goal,
     info: stoppedInfo(result), ...actionFailures(result),
     resume: "Inspect the failure and current page, then resume the failed step and remaining tail only. Completed effects are not rolled back.",
-    ...Object.fromEntries(["pending", "candidates", "page_text", "error", "verification_failures"].filter(k => result[k] !== undefined).map(k => [k, result[k]])) });
+    ...Object.fromEntries(["pending", "candidates", "page_text", "error", "verification_failures", "outcome"].filter(k => result[k] !== undefined).map(k => [k, result[k]])) });
   try {
     onProgress({ ...summary(), phase, step: 1, goal: steps[0]?.goal });
     if (url) await b.open(url);
@@ -33,8 +33,8 @@ export async function runPlan(b, steps, { url, log = () => {}, onProgress = () =
     }
     return { status: "done", ...summary() };
   } catch (error) {
-    const diagnostic = errorDiagnostic(error, { phase });
-    return failed({ status: error.status ?? "error", info: diagnostic.message, error: diagnostic });
+    const diagnostic = errorDiagnostic(error, { phase, ...error.diagnostic });
+    return failed({ status: error.status ?? "error", info: diagnostic.message, error: diagnostic, ...(error.outcome ? { outcome: error.outcome } : {}) });
   }
 }
 
@@ -50,7 +50,7 @@ export async function verificationFailures(b, step, downloadBaseline = "") {
   if (spec.field) {
     const { label, value_key } = spec.field;
     const element = page.elements.find(e => (e.label || e.placeholder || e.name) === label);
-    const actual = element ? await b.locate(element.i).inputValue().catch(() => null) : null;
+    const actual = element ? await b.readValue(element, page).catch(() => null) : null;
     checks.push(step.values?.[value_key] !== undefined && actual === step.values[value_key]);
   }
   if (spec.download) {

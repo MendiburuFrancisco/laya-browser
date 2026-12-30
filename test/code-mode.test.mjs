@@ -146,6 +146,20 @@ test("operation failures retain method, multiline cause and completed progress o
   }
 });
 
+test("Code Mode preserves the operation phase and unknown outcome", async () => {
+  const r = await executeCode({ code: `await browser.open({url:'https://example.test'});` }, {
+    invoke: async () => { throw Object.assign(new Error("Navigation timed out"), {
+      code: "navigation_timeout", outcome: "unknown",
+      diagnostic: { phase: "browser_launch", transport_phase: "http_headers", outcome: "unknown", attempt_id: "attempt-1" },
+    }); },
+  });
+  assert.equal(r.status, "error");
+  assert.equal(r.outcome, "unknown");
+  assert.equal(r.error.phase, "browser_launch");
+  assert.equal(r.error.transport_phase, "http_headers");
+  assert.equal(r.error.attempt_id, "attempt-1");
+});
+
 test("timeout includes nested run progress and cleanup failure does not hide the original error", async () => {
   const r = await executeCode({ code: `await browser.run({steps:[{goal:'first'},{goal:'second'}]});`, timeout_ms: 500 }, {
     invoke: async (_, __, { signal, onProgress }) => {

@@ -593,7 +593,7 @@ The browser itself retains its normal navigation/network capabilities.
 
 | Limit | Default | Maximum |
 |---|---:|---:|
-| `timeout_ms` (includes browser calls and sandbox startup) | 60,000 | 300,000 |
+| `timeout_ms` (includes browser calls and sandbox startup) | 120,000 | 300,000 |
 | `max_operations` (browser API calls) | 30 | 100 |
 | `max_decision_calls` (Laya/Jev calls, shared across steps) | 100 | 300 |
 | `max_browser_actions` (includes cached actions and nested plans) | 100 | 1,000 |
@@ -754,6 +754,8 @@ stays the default.
 - **Change the default:** `JEV_BROWSER=blood`. In the CLI: `--browser=blood`.
 - **Downloads** go to the same directory as with Chromium: the container shares a directory with this
   computer. The container is removed when the session closes or the process ends.
+- **Video recording** works as with Chromium, without a window: set `JEV_BROWSER_VIDEO_DIR` or pass
+  `record_video`. Open the WebM files in another player: Blood Browser records them but does not play them.
 - `localhost` and `127.0.0.1` reach this computer with Docker Desktop. The local site
   must listen on IPv4: a server on `::1` only is refused (for Vite, use `--host 127.0.0.1`). With Docker Engine on Linux, the
   local site must also listen on the Docker bridge address.
@@ -765,7 +767,8 @@ stays the default.
 | `JEV_BROWSER_NO_INSTALL=1` | do not download the image |
 
 It has no visible window and no persistent profile: the MCP server applies `JEV_BROWSER_HEADED` and
-`JEV_BROWSER_PROFILE` to Chromium only. Blood Browser is pre-alpha and its TLS code has not been audited,
+`JEV_BROWSER_PROFILE` to Chromium only. Its sessions do not get the camera, microphone and notification
+permissions that Chromium gets. Blood Browser is pre-alpha and its TLS code has not been audited,
 so do not use it with real credentials or sensitive data.
 
 **Agent tasks.** `browser_agent_task` runs a one-shot
