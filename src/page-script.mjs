@@ -38,12 +38,22 @@ export const ENUMERATE = ({ start, frame }) => {
   walk(document);
   for (const el of all) if (el.hasAttribute("data-jev-i")) el.removeAttribute("data-jev-i");
 
+  // A styled dropdown is often a transparent native <select> laid over a visible box. It is the real
+  // control if it takes the click. One left behind a custom widget (its own sibling on top, no
+  // pointer events, or shrunk to a pixel) is not: there the widget is what a person uses.
+  const overlaySelect = el => {
+    if (el.tagName !== "SELECT") return false;
+    const st = getComputedStyle(el), r = el.getBoundingClientRect();
+    if (+st.opacity > 0.05 || st.pointerEvents === "none" || r.width < 8 || r.height < 8) return false;
+    const top = el.getRootNode().elementFromPoint?.(r.left + r.width / 2, r.top + r.height / 2);   // null outside the viewport
+    return !top || top === el || !el.parentElement?.contains(top);
+  };
   const visible = el => {
     const r = el.getBoundingClientRect();
     if (r.width < 1 || r.height < 1) return false;
     const st = getComputedStyle(el);
     // transparent checkboxes/radios/file inputs are usually styled replacements that still take clicks
-    return st.visibility !== "hidden" && st.display !== "none" && (+st.opacity > 0.05 || /^(checkbox|radio|file)$/.test(el.type));
+    return st.visibility !== "hidden" && st.display !== "none" && (+st.opacity > 0.05 || /^(checkbox|radio|file)$/.test(el.type) || overlaySelect(el));
   };
   const byIds = ids => clean((ids || "").split(/\s+/).map(id => document.getElementById(id)?.innerText).filter(Boolean).join(" "));
   const sibText = el => {
@@ -95,7 +105,9 @@ export const ENUMERATE = ({ start, frame }) => {
       // is an <a> without href or a role-less custom button (router links, styled tabs), a
       // self-inclusive closest() disqualifies the exact element this fallback exists to catch.
       const cur = getComputedStyle(el).cursor;
-      pick = cur === "pointer" && getComputedStyle(el.parentElement).cursor !== "pointer" && !el.parentElement.closest("a, button, [role=button]");
+      pick = cur === "pointer" && getComputedStyle(el.parentElement).cursor !== "pointer" && !el.parentElement.closest("a, button, [role=button]")
+        // the box under a transparent select: the select is listed itself and covers it
+        && ![...el.querySelectorAll("select")].some(s => overlaySelect(s) && visible(s));
     }
     // table headers (often sortable) and sizeable images (hover targets, image links' content)
     if (!pick && (tag === "th" && el.closest("thead") || tag === "img" && !el.closest("a, button"))) {

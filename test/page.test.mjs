@@ -486,3 +486,26 @@ test("secrets in values are shown to Jev by key only; the real value is still ty
   assert.ok(sent.includes("ada"));
   assert.equal(b.resolve(page, { tool: { choice: "type", probabilities: { type: 1 } }, target: { choice: "0", probabilities: { 0: 1 } }, value: { choice: "password" } }, { username: "ada", password: "hunter2" }).value, "hunter2");
 });
+
+test("a transparent select over a styled box is listed as a select, and its box is not", async () => {
+  // The usual styled dropdown: the text is a <span>, and an invisible native select on top takes the click.
+  const b2 = await JevBrowser.launch({ browser });
+  const box = (id, extra = "", after = "") => `<span class="box"><span>One</span><select id="${id}" name="${id}" style="${extra}"><option>One</option><option>Two</option></select>${after}</span>`;
+  await b2.page.setContent(`<style>.box{position:relative;display:block;width:200px;height:30px;margin:10px;cursor:pointer}
+    .box select{position:absolute;inset:0;width:200px;height:30px;opacity:.001} .menu{position:absolute;inset:0;background:#eee}</style>
+    ${box("styled")}${box("replaced", "", `<div class="menu">Custom menu</div>`)}${box("inert", "pointer-events:none")}${box("tiny", "width:1px;height:1px")}
+    <div style="height:3000px"></div>${box("below")}`);
+  const selects = async () => (await b2.snapshot()).elements.filter(e => e.tag === "select");
+  const { elements } = await b2.snapshot();
+  assert.deepEqual((await selects()).map(e => e.name), ["styled", "below"], "only the ones that take the click");
+  const styled = elements.find(e => e.name === "styled");
+  assert.deepEqual([styled.value, styled.options, styled.covered], ["One", ["One", "Two"], undefined]);
+  assert.equal(elements.filter(e => e.tag === "span").length, 3, "the boxes of the other three stay clickable");
+
+  await b2.actOn({ action: "select", element: styled.i, value: "Two" });
+  assert.equal(await b2.page.evaluate(() => document.querySelector("#styled").value), "Two");
+
+  await b2.page.evaluate(() => document.body.insertAdjacentHTML("beforeend", `<div style="position:fixed;inset:0;background:#fff">Modal</div>`));
+  assert.equal((await selects()).find(e => e.name === "styled")?.covered, true, "a modal on top marks it as covered");
+  await b2.close();
+});
