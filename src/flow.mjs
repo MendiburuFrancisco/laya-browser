@@ -2,8 +2,8 @@
 // `assert` is a JS function source evaluated in the page after the step (ground truth for tests).
 import { JevBrowser } from "./session.mjs";
 
-export async function runFlow(flow, { headed = false, slowMo = 0, browser, log = console.log, stopOnFail = flow.stopOnFail !== false, allowIrreversible = false } = {}) {
-  const b = await JevBrowser.launch({ headed, slowMo, browser });
+export async function runFlow(flow, { headed = false, slowMo = 0, browser, use, log = console.log, stopOnFail = flow.stopOnFail !== false, allowIrreversible = false } = {}) {
+  const b = await JevBrowser.launch({ headed, slowMo, browser, use });
   const t0 = Date.now(); const results = [];
   try {
     await b.open(flow.url);

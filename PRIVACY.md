@@ -31,6 +31,10 @@ TypeSafe processes these requests under its own terms and privacy policy
 (<https://docs.typesafe.ai>), and OpenRouter, when used, under its own
 (<https://openrouter.ai/privacy>). jev-browser is not affiliated with either.
 
+If you run `browser_agent_task` with a `task`, Blood Browser sends your task and the page content it reads
+to the model provider you set in `BLOOD_BROWSER_PROVIDER`, with that provider's key. Its `search` tool sends
+queries to an external search site. Page content is not redacted there. Runs with `commands` use no model.
+
 The browser also loads the websites you or your AI client direct it to, as any browser does.
 
 ## What stays on your machine

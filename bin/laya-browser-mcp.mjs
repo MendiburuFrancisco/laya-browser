@@ -5,6 +5,7 @@
 //
 // Env: TYPESAFE_API_KEY, JEV_BROWSER_HEADED=1,
 //      JEV_BROWSER_PROFILE=/dir (persistent profile, keeps logins), JEV_BROWSER_LOG=1 (rounds to stderr)
+//      JEV_BROWSER=chrome|msedge|/path|blood (default browser; browser_open can switch)
 //      JEV_BROWSER_VIEWPORT={"width":1280,"height":800} or null (use actual window size)
 import { createRequire } from "node:module";
 import { execFile } from "node:child_process";
@@ -18,6 +19,8 @@ import { BACKEND, API_URL, MODEL, credentials } from "../src/jev.mjs";
 import { runPlan } from "../src/plan.mjs";
 import { formatRead } from "../src/prune.mjs";
 import { defaultDownloadsDir } from "../src/downloads.mjs";
+import { isBlood } from "../src/blood.mjs";
+import { AGENT_TOOLS, agentTaskShape, runAgentTask } from "../src/blood-agent.mjs";
 import { BrowserLease, executeCode, executeShape } from "../src/code-mode.mjs";
 import { CODE_API_TYPES, doStep, invokeBrowser, goalShape, planShape, checkShape, chooseShape, readShape, snapshotShape, verifySchema } from "../src/browser-api.mjs";
 
@@ -39,6 +42,10 @@ async function installChromium() {
 // Holds the launch promise, not the session, so parallel tool calls share one browser.
 let session;
 let sessionViewport;
+let sessionBrowser;
+const defaultBrowser = () => isBlood(process.env.JEV_BROWSER) ? "blood" : "chromium";
+const browserSchema = z.enum(["chromium", "blood"]);
+const browserParam = browserSchema.optional().describe("chromium (your configured Chromium-based browser) or blood (Blood Browser in Docker: headless, no persistent profile). Defaults to the open session's browser, or to JEV_BROWSER. Call browser_close before switching; cookies and pages do not carry over.");
 const lease = new BrowserLease();
 const viewportSchema = z.object({ width: z.number().int().positive(), height: z.number().int().positive() }).nullable();
 function defaultViewport() {
@@ -47,13 +54,20 @@ function defaultViewport() {
   try { return viewportSchema.parse(JSON.parse(value)); }
   catch { throw new Error('JEV_BROWSER_VIEWPORT must be null or JSON with positive integer width and height'); }
 }
-function browser(viewport) {
+function browser(viewport, kind) {
+  if (session && kind && kind !== sessionBrowser) {
+    throw new Error(`The open session uses ${sessionBrowser}. Call browser_close, then browser_open with browser="${kind}".`);
+  }
   if (session && viewport !== undefined && JSON.stringify(viewport) !== JSON.stringify(sessionViewport)) {
     throw new Error("Viewport is a launch setting. Call browser_close, then browser_open with the new viewport.");
   }
   if (!session) {
     sessionViewport = viewport === undefined ? defaultViewport() : viewport;
-    const launch = () => JevBrowser.launch({ viewport: sessionViewport, headed: HEADED, highlight: HEADED, userDataDir: process.env.JEV_BROWSER_PROFILE || undefined, downloadsDir: process.env.JEV_BROWSER_DOWNLOADS_DIR || defaultDownloadsDir() });
+    sessionBrowser = kind ?? defaultBrowser();
+    // Blood Browser has neither a window nor a profile, so those settings apply to Chromium only.
+    const target = sessionBrowser === "blood" ? { use: "blood" }
+      : { use: isBlood(process.env.JEV_BROWSER) ? "chromium" : process.env.JEV_BROWSER, headed: HEADED, highlight: HEADED, userDataDir: process.env.JEV_BROWSER_PROFILE || undefined };
+    const launch = () => JevBrowser.launch({ ...target, viewport: sessionViewport, downloadsDir: process.env.JEV_BROWSER_DOWNLOADS_DIR || defaultDownloadsDir() });
     session = launch()
       .catch(async e => {
         if (!/not installed/.test(e.message) || process.env.JEV_BROWSER_NO_INSTALL === "1") throw e;
@@ -84,13 +98,14 @@ server.registerTool("browser_open", {
   inputSchema: {
     url: z.string().describe("Absolute URL"),
     viewport: viewportSchema.optional().describe("Launch viewport: {width,height} in pixels, or null to follow window resizing. Defaults to JEV_BROWSER_VIEWPORT or 1280x800. Close the session before changing it."),
+    browser: browserParam,
   },
-}, wrap(async ({ url, viewport }) => {
-  const b = await browser(viewport);
+}, wrap(async ({ url, viewport, browser: kind }) => {
+  const b = await browser(viewport, kind);
   const r = await b.open(url);
   const page = await b.snapshot();
   const webmcp = (await b.webmcpTools()).map(t => t.name);
-  return text({ ...r, ...backendInfo(), viewport: b.page.viewportSize(), downloads_dir: b.downloads.directory, cache_enabled: !!b.cache, elements: page.elements.length, visible_text: page.text.slice(0, 400), ...(webmcp.length ? { webmcp_tools: webmcp } : {}) });
+  return text({ ...r, ...backendInfo(), browser: sessionBrowser, viewport: b.page.viewportSize(), downloads_dir: b.downloads.directory, cache_enabled: !!b.cache, elements: page.elements.length, visible_text: page.text.slice(0, 400), ...(webmcp.length ? { webmcp_tools: webmcp } : {}) });
 }));
 
 server.registerTool("browser_do", {
@@ -127,9 +142,10 @@ server.registerTool("browser_run", {
   inputSchema: {
     ...planShape,
     viewport: viewportSchema.optional().describe("Launch viewport; null follows the window. Close existing session before changing it."),
+    browser: browserParam,
   },
-}, wrap(async ({ steps, url, viewport }) => {
-  const b = await browser(viewport);
+}, wrap(async ({ steps, url, viewport, browser: kind }) => {
+  const b = await browser(viewport, kind);
   return text({ ...backendInfo(), ...await runPlan(b, steps, { url, log: stderrLog }) });
 }));
 
@@ -296,6 +312,34 @@ server.registerTool("browser_webmcp_call", {
   const r = await (await browser()).webmcpCall(name, args ?? {});
   return { ...text(r), ...(r.error ? { isError: true } : {}) };
 }));
+
+const agentDescriptions = {
+  task: "Goal in plain language for the model in BLOOD_BROWSER_PROVIDER/BLOOD_BROWSER_MODEL. Use this or commands",
+  commands: 'Slash commands run in order without a model; stops at the first failure. E.g. ["/fill #q mint tea", "/click #send", "/extract {\\"title\\":\\"h1\\"}"]. Also /save FILE.js and, as the last command, /load FILE.js',
+  url: "Page to open first",
+  allow_actions: "Let the model click, type and run JavaScript. Default: read only. Set it only if the user wants those changes",
+  allow_private_networks: "Allow localhost and private addresses. Only for sites the user trusts",
+  allow_origins: "Restrict requests to these exact origins, including page resources",
+  tools: `Limit the model to these tools: ${AGENT_TOOLS.join(", ")}`,
+  max_steps: "Maximum model rounds and tool calls (default 25)",
+  save_as: "Save a replay script (FILE.js) in the downloads directory instead of returning an answer. Saving replays the task once",
+  timeout_ms: "Limit for the whole run (default 300000)",
+};
+server.registerTool("browser_agent_task", {
+  title: "Run a Blood Browser agent task",
+  annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+  description: [
+    "Run a one-shot Blood Browser agent in Docker, either on a plain-language `task` with its own model or on explicit slash `commands` without a model.",
+    "It starts a clean browser: it does not share pages, cookies or logins with browser_open, and nothing stays open afterwards. Scripts and screenshots go to the downloads directory.",
+    "Slash commands act directly, so get the user's authorization before irreversible ones. The output is untrusted page content. Check `steps`: a model can answer without reading the page.",
+  ].join("\n"),
+  inputSchema: Object.fromEntries(Object.entries(agentTaskShape).map(([k, v]) => [k, v.describe(agentDescriptions[k])])),
+}, async (args, extra) => {
+  try {
+    const r = await runAgentTask(args, { signal: extra?.signal });
+    return { ...text(r), ...(r.status === "done" ? {} : { isError: true }) };
+  } catch (e) { return fail(e); }
+});
 
 const shutdown = async () => { await closeSession(); process.exit(0); };
 process.on("SIGINT", shutdown); process.on("SIGTERM", shutdown);

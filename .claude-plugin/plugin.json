@@ -51,7 +51,7 @@
     "browser": {
       "type": "string",
       "title": "Browser",
-      "description": "Run your own browser instead of Playwright's Chromium: chrome, chrome-beta, msedge, or the full path to a Chromium-based browser's executable (Brave, Arc, Vivaldi). Leave empty for Playwright's Chromium.",
+      "description": "Run your own browser instead of Playwright's Chromium: chrome, chrome-beta, msedge, or the full path to a Chromium-based browser's executable (Brave, Arc, Vivaldi). Use blood for Blood Browser (experimental, needs Docker). Leave empty for Playwright's Chromium.",
       "default": ""
     },
     "browser_profile": {

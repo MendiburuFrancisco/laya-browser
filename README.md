@@ -284,7 +284,7 @@ From a source checkout the server reads `TYPESAFE_API_KEY` (or `OPENROUTER_API_K
 
 | tool | purpose |
 |---|---|
-| `browser_open(url, viewport?)` | navigate and wait; viewport object fixes resolution, null follows window size |
+| `browser_open(url, viewport?, browser?)` | navigate and wait; `browser` is `chromium` or [`blood`](#blood-browser); viewport object fixes resolution, null follows window size |
 | `browser_do(goal, values?, max_actions?, allow_irreversible?, explain?)` | work toward one outcome; returns a status |
 | `browser_run(steps, url?, viewport?)` | run an ordered plan locally; return only on completion or the first problem |
 | `browser_execute(code, values?, ...)` | compose browser operations in isolated JavaScript; works with Laya and Jev |
@@ -294,6 +294,7 @@ From a source checkout the server reads `TYPESAFE_API_KEY` (or `OPENROUTER_API_K
 | `browser_act(action, element, value?, key?, destination?, accept_dialog?)` | act on an element directly, no model; confirm/prompt dialogs are dismissed unless `accept_dialog`. `scroll` moves the page's main scrollable area (or the box around `element`) by most of a screen, `value: "up"` goes back, and the reply says how far it `scrolled` |
 | `browser_read(question, max_chars?)` | the page text that helps answer a question; Jev drops the rest |
 | `browser_screenshot(full_page?)` | PNG image |
+| `browser_agent_task(task or commands, url?, …)` | run a [Blood Browser agent task](#blood-browser) in a separate clean browser |
 | `browser_close()` | end the session |
 | `browser_webmcp_tools()` | list the [WebMCP](https://github.com/webmachinelearning/webmcp) tools the page registered |
 | `browser_webmcp_call(name, arguments?)` | run one of the page's WebMCP tools; no clicking, no Jev call |
@@ -503,6 +504,50 @@ your everyday profile), `JEV_BROWSER_LOG=1` prints per-round decisions to stderr
 and `JEV_BROWSER_NO_INSTALL=1` turns off the Chromium download on first use. The MCP server
 reads `TYPESAFE_API_KEY` or `OPENROUTER_API_KEY` from its environment, or from the `.env` of a source checkout, but
 never from the `.env` of the directory it was started in.
+
+### Blood Browser
+
+[Blood Browser](https://bloodbrowser.context.dev) is an experimental alternative to Chromium. It is a
+separate engine, and here it runs in Docker (its native Windows build has no CDP server). Chromium
+stays the default.
+
+- **Switch per session:** `browser_open({ url, browser: "blood" })` or `browser: "chromium"`. Call
+  `browser_close` before switching; pages and cookies do not carry over.
+- **Change the default:** `JEV_BROWSER=blood`. In the CLI: `--browser=blood`.
+- **Downloads** go to the same directory as with Chromium: the container shares a directory with this
+  computer. The container is removed when the session closes or the process ends.
+- `localhost` and `127.0.0.1` reach this computer with Docker Desktop. The local site
+  must listen on IPv4: a server on `::1` only is refused (for Vite, use `--host 127.0.0.1`). With Docker Engine on Linux, the
+  local site must also listen on the Docker bridge address.
+
+| Setting | Effect |
+|---|---|
+| `JEV_BLOOD_IMAGE` | another image or version (default `ghcr.io/context-dot-dev/blood-browser:0.1.13`) |
+| `JEV_BROWSER_CDP_URL` | with `blood`, connect to this endpoint instead of starting Docker. Downloads work only if it shares this computer's file system |
+| `JEV_BROWSER_NO_INSTALL=1` | do not download the image |
+
+It has no visible window and no persistent profile: the MCP server applies `JEV_BROWSER_HEADED` and
+`JEV_BROWSER_PROFILE` to Chromium only. Blood Browser is pre-alpha and its TLS code has not been audited,
+so do not use it with real credentials or sensitive data.
+
+**Agent tasks.** `browser_agent_task` runs a one-shot
+[Blood Browser agent](https://bloodbrowser.context.dev/docs/agent-tasks) in its own clean browser. It does
+not share the session of `browser_open`.
+
+```js
+// Without a model. Stops at the first command that fails.
+browser_agent_task({ url: "https://example.com", commands: ['/extract {"about":"p"}', "/save about.js"] })
+// With a model. Read-only unless allow_actions is true.
+browser_agent_task({ url: "https://example.com", task: "What is this site for?" })
+```
+
+A `task` needs `BLOOD_BROWSER_PROVIDER` (`anthropic`, `openai`, `gemini`, `openrouter`, `compatible`,
+`ollama` or `llama.cpp`), `BLOOD_BROWSER_MODEL` and that provider's key, such as `ANTHROPIC_API_KEY`. Set
+them in the MCP server's environment or in the `.env` of a source checkout. Only that key enters the
+container. Localhost and private addresses need `allow_private_networks: true`. Scripts and screenshots are
+saved in the downloads directory.
+
+`npm run test:blood` runs the integration tests. They need Docker.
 
 ### Library
 

@@ -121,7 +121,8 @@ claude mcp add laya-browser \
 | --- | --- |
 | `JEV_BACKEND=laya` | Usa el backend local sin clave de TypeSafe. |
 | `JEV_API_URL` | Endpoint completo del servidor Laya. |
-| `JEV_BROWSER_HEADED=1` | Abre el navegador visible. |
+| `JEV_BROWSER_HEADED=1` | Abre el navegador visible (solo Chromium). |
+| `JEV_BROWSER=blood` | Usa Blood Browser por defecto. Necesita Docker. |
 | `JEV_BROWSER_VIEWPORT=null` | La página se ajusta al tamaño de la ventana. |
 | `JEV_BROWSER_PROFILE=/ruta/absoluta/perfil` | Conserva sesiones de inicio de sesión entre ejecuciones. |
 | `JEV_CACHE=0` | Desactiva la caché para que las decisiones se consulten al modelo. |
@@ -314,6 +315,22 @@ La suite `npm test` usa MCP y Chromium reales con respuestas HTTP simuladas para
 ambas configuraciones. El ejemplo anterior consulta el modelo real y verifica
 los campos del DOM. Code Mode no cambia la precisión ni la latencia de inferencia
 de Laya/Jev. Para rutas lineales, puedes seguir usando `browser_run`.
+
+## Alternar entre Chromium y Blood Browser
+
+Chromium es el navegador por defecto. Para usar Blood Browser, inicia Docker y
+llama a `browser_open` con `browser: "blood"`. Para volver, llama a
+`browser_close` y luego a `browser_open` con `browser: "chromium"`. Las páginas y
+las cookies no pasan de un navegador a otro.
+
+Las descargas quedan en la misma carpeta con los dos navegadores. Blood Browser
+no tiene ventana visible ni perfil persistente. Es pre-alpha y su TLS no tiene
+auditoría: no lo uses con credenciales reales ni datos sensibles.
+
+`browser_agent_task` ejecuta las Agent Tasks de Blood Browser en un navegador
+limpio y separado. Con `commands` no necesita un modelo. Con `task` necesita
+`BLOOD_BROWSER_PROVIDER`, `BLOOD_BROWSER_MODEL` y la clave del proveedor en el
+entorno del MCP. Consulta los detalles en el [README](README.md#blood-browser).
 
 ## Descargas del navegador
 

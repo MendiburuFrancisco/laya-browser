@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 // Read only recognised settings from .env, without modifying the process environment.
-function setting(name, fallback) {
+export function setting(name, fallback) {
   if (process.env[name] !== undefined) return process.env[name];
   const files = process.env.JEV_BROWSER_MCP === "1" ? [resolve(ROOT, ".env")] : [resolve(process.cwd(), ".env"), resolve(ROOT, ".env")];
   for (const p of files) {

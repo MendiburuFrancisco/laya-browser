@@ -10,6 +10,7 @@
 // element). Follow-up requests are made only when needed: a key to press, a drag destination,
 // an option to select, or a stricter "is it done" when the answers disagree.
 import { chromium } from "playwright";
+import { isBlood, startBlood } from "./blood.mjs";
 import { DownloadManager, defaultDownloadsDir } from "./downloads.mjs";
 import { jev } from "./jev.mjs";
 import { ENUMERATE, TRACK_INTERACTIONS, EXTRACT_BLOCKS } from "./page-script.mjs";
@@ -114,7 +115,7 @@ export function repeatsBlock(seq, k, times) {
 
 // JEV_BROWSER: a Playwright channel for an installed browser (chrome, chrome-beta, msedge, ...)
 // or the path to any Chromium-based browser's executable (Brave, Arc, Vivaldi, ...).
-// Empty or "chromium" keeps Playwright's own Chromium.
+// Empty or "chromium" keeps Playwright's own Chromium. "blood" is Blood Browser (see blood.mjs).
 export function browserOptions(use) {
   use = use?.trim();
   if (!use || use === "chromium") return {};
@@ -126,8 +127,10 @@ export class JevBrowser {
   // highlight -> outline each target with Jev's decision before acting (for watching a headed run).
   // use -> an installed browser channel or executable path (default JEV_BROWSER).
   static async launch({ headed = false, slowMo = 0, viewport = { width: 1280, height: 800 }, storageState, browser, userDataDir, highlight = false, downloadsDir = defaultDownloadsDir(), use = process.env.JEV_BROWSER } = {}) {
-    let context, own = false, downloads;
-    const custom = browserOptions(use), opts = { headless: !headed, slowMo, ...custom };
+    let context, own = false, downloads, blood;
+    const wantsBlood = !browser && isBlood(use);
+    if (wantsBlood && (headed || userDataDir)) throw new Error("Blood Browser has no visible window and no persistent profile. Turn off headed mode and the profile, or use Chromium.");
+    const custom = wantsBlood ? {} : browserOptions(use), opts = { headless: !headed, slowMo, ...custom };
     try {
     downloads = new DownloadManager(downloadsDir);
     await downloads.initialize();
@@ -135,10 +138,13 @@ export class JevBrowser {
       context = await chromium.launchPersistentContext(userDataDir, { ...opts, viewport, acceptDownloads: true });
     } else {
       own = !browser;
+      if (wantsBlood) { blood = await startBlood({ slowMo }); browser = blood.browser; }
       browser ??= await chromium.launch(opts);
       context = await browser.newContext({ viewport, storageState, acceptDownloads: true });
+      if (blood) await blood.prepare(context, await context.newPage());
     }
     } catch (e) {
+      await blood?.close();
       const msg = String(e.message);
       if (Object.keys(custom).length && /is not found|ENOENT|Executable doesn't exist/i.test(msg)) throw new Error(`Browser "${use}" (JEV_BROWSER) was not found. Install it, or set JEV_BROWSER to a Chromium-based browser's executable path, or unset it to use Playwright's Chromium.`);
       if (/Executable doesn't exist|browserType\.launch/i.test(msg) && /install/i.test(msg)) throw new Error("Chromium for Playwright is not installed. Run: npx playwright install chromium");
@@ -147,6 +153,7 @@ export class JevBrowser {
     await context.addInitScript(TRACK_INTERACTIONS);
     const b = new JevBrowser(browser, context, own);
     b.downloads = downloads;
+    b.blood = blood;
     b.highlight = highlight;
     b.page = context.pages()[0] ?? await context.newPage();
     for (const p of context.pages()) downloads.attach(p);
@@ -945,7 +952,8 @@ export class JevBrowser {
   async close() {
     const pending = await this.downloads?.drain();
     await this.context.close().catch(() => {});
-    if (this.ownBrowser) await this.browser.close().catch(() => {});
+    if (this.blood) await this.blood.close();
+    else if (this.ownBrowser) await this.browser.close().catch(() => {});
     return { pending_downloads: pending ?? [] };
   }
 }
