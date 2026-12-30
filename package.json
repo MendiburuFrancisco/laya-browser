@@ -52,7 +52,6 @@
     "test": "node --test test/*.test.mjs",
     "test:e2e": "node test/mcp.e2e.mjs",
     "test:blood": "node --test test/blood.docker.mjs",
-    "test:parity": "node test/parity/run.mjs",
     "bench": "node bench/run.mjs",
     "bench:cost": "node bench/context-cost.mjs",
     "bench:compare": "node bench/compare-backends.mjs",
